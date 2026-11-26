@@ -1,7 +1,7 @@
 import copy
 from magiconfig import MagiConfig
 from model_fcdc_base import config as base
-from svjHelper import masses_snowmass, fcdc_config, fcdc_config_simp, fcdc_rinv, gchi_lhcdm
+from svjHelper import masses_snowmass, fcdc_config, fcdc_config_simp, fcdc_rinv
 
 mpi = 6
 ratios = [0.3, 0.6, 1.0, 1.4, 1.6, 1.7, 2.0, 2.5]
@@ -16,6 +16,5 @@ for ratio in ratios:
     simp_common = copy.deepcopy(common)
     simp_common.spectrum = 'fcdcSimp'
     simp_common.Nc, simp_common.Nf = Nc, Nf
-    simp_common.gchi = gchi_lhcdm(gDM=1.0, Nc=Nc, Nf=Nf)
     _, simp = fcdc_config_simp(common=simp_common, rinv=fcdc_rinv(Nf=Nf, Ns=Ns))
     setattr(config, f'{tag}_simp', simp)
