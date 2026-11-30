@@ -563,13 +563,13 @@ def histogram(filename, helper, with_constituents=True, gen_only=False, debug=Fa
         fill_hist("dark_pion_initial_pt",50,0,mmed*0.5,r"$p_{\text{T}}(\pi_{\text{initial}})$"),
         fill_hist("dark_rho_initial_pt",50,0,mmed*0.5,r"$p_{\text{T}}(\rho_{\text{initial}})$"),
         fill_hist("dark_rho_pion_initial_pt_ratio",50,0,4,r"$\langle p_{\text{T}}(\rho_{\text{initial}}) \rangle / \langle p_{\text{T}}(\pi_{\text{initial}}) \rangle$"),
-        fill_hist("n_pion",20,0,20,r"$n_{\pi}$"),
-        fill_hist("n_pion_stable",20,0,20,r"$n_{\pi}^{\text{stable}}$"),
-        fill_hist("n_pion_unstable",20,0,20,r"$n_{\pi}^{\text{unstable}}$"),
-        fill_hist("n_rho",20,0,20,r"$n_{\rho}$"),
-        fill_hist("n_rho_pipi",20,0,20,r"$n_{\rho}^{\pi\pi}$"),
-        fill_hist("n_rho_3body",20,0,20,r"$n_{\rho}^{\text{3body}}$"),
-        fill_hist("n_rho_SM",20,0,20,r"$n_{\rho}^{\text{SM}}$"),
+        fill_hist("n_pion",100,-0.5,99.5,r"$n_{\pi}$"),
+        fill_hist("n_pion_stable",100,-0.5,99.5,r"$n_{\pi}^{\text{stable}}$"),
+        fill_hist("n_pion_unstable",100,-0.5,99.5,r"$n_{\pi}^{\text{unstable}}$"),
+        fill_hist("n_rho",100,-0.5,99.5,r"$n_{\rho}$"),
+        fill_hist("n_rho_pipi",100,-0.5,99.5,r"$n_{\rho}^{\pi\pi}$"),
+        fill_hist("n_rho_3body",100,-0.5,99.5,r"$n_{\rho}^{\text{3body}}$"),
+        fill_hist("n_rho_SM",100,-0.5,99.5,r"$n_{\rho}^{\text{SM}}$"),
         fill_hist("mMediator",50,0,mmed*1.5,r"$m_{\text{mediator}}$ [GeV]"),
         fill_hist("DPJet12_pt",50,0,mmed*0.75,r"$p_{\text{T}}(J_{JETIND}^{\text{DP}})$ [GeV]"),
         fill_hist("DHJet12_pt",50,0,mmed*0.75,r"$p_{\text{T}}(J_{JETIND}^{\text{DH}})$ [GeV]"),
@@ -608,7 +608,7 @@ def histogram(filename, helper, with_constituents=True, gen_only=False, debug=Fa
 
             for k in kt_cuts:
                 hist_dict.update(chain.from_iterable([
-                    fill_hist(f"{pre}Jet12_lundMult{k}",20,0,20,r"Primary Lund Multiplicity $(J_{JETIND}^{\text{"+label+"}})$, "+f"$k_T>{k}$ GeV")
+                    fill_hist(f"{pre}Jet12_lundMult{k}",20,-0.5,19.5,r"Primary Lund Multiplicity $(J_{JETIND}^{\text{"+label+"}})$, "+f"$k_{{\text{{T}}}}>{k}$ GeV")
                 ]))
             for name, (ecf_label, bins) in ecf_hists.items():
                 hist_dict.update(chain.from_iterable([

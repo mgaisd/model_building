@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-# Plots and summary tables for the Lambda / probVector scan of the FCDC complete and simplified models.
-# Each scan is shown at reco level (distributions) and along the dark jet chain
-# (dark partons -> dark hadrons -> stable / visible descendants -> reco jets).
-# Reads <samples>/s-channel*/{Hists,Meta}.pkl as written by run_model (see run_scan.sh).
-import os, sys, csv
+# Compare samples that differ in one model parameter: distributions with ratios to a reference sample,
+# mean shifts along the dark jet chain (dark partons -> dark hadrons -> stable / visible descendants -> reco jets),
+# primary Lund multiplicity vs kT threshold, and means vs the parameter.
+# Reads <samples>/*/{Hists,Meta}.pkl as written by run_model.
+import os, sys, csv, itertools
 import numpy as np
 import matplotlib as mpl
 mpl.use('Agg')
@@ -13,82 +13,121 @@ from magiconfig import ArgumentParser, ArgumentDefaultsRawHelpFormatter
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 from common import set_plot_style, resolve_models, accumulate_data
+from DS_observables import KT_CUTS
 
 # repo plot style (font sizes and the accessible color/linestyle/marker cycle)
 STYLES = list(set_plot_style())
 MUTED = '#9c9ca1'
-THRESHOLD = 1.52  # mpi/Lambda where mrho = 2 mpi in the Snowmass mass scheme: 2-body below, 3-body above
-# scan points: mpi/Lambda per regime with its reference, and probVector (reference plus the points scanned at both reference mpi/Lambda)
-REGIMES = {'2body': '2-body', '3body': '3-body'}
-REF = {'2body': 0.6, '3body': 1.7}
-RATIOS = {'2body': [0.3, 0.6, 1.0, 1.4], '3body': [1.6, 1.7, 2.0, 2.5]}
-PV_REF = 0.333
-PV_SCAN = [0.1, 0.2, 0.5, 0.75]
-# symbols of the scanned parameters (keys as in Samples), model names in tables and in legends
-PAR = {'r': r'm_\pi/\Lambda', 'pv': 'p_V'}
 PT, KT = r'p_{\text{T}}', r'k_{\text{T}}'
-MODEL_LABEL = {'fcdc': 'complete', 'fcdcSimp': 'simplified'}
-MODEL_LEGEND = {'fcdc': 'FCDC (complete)', 'fcdcSimp': 'simplified'}
 
+# symbols of model parameters and labels of parameter values; other parameters are shown as key=value
+SYMBOLS = {'mpi_over_scale': r'm_{\pi}/\Lambda', 'pvector': r'p_{V}', 'rinv': r'r_{\text{inv}}', 'Nc': r'N_{c}', 'Nf': r'N_{f}', 'mmed': r'm_{\text{med}}'}
+VALUE_LABELS = {'spectrum': {'fcdc': 'FCDC (complete)', 'fcdcSimp': 'simplified'}}
+# parameters derived from the stored ones
+DERIVED = {'mpi_over_scale': lambda m: m['mpi']/m['scale']}
+
+# per-jet invisible energy fraction, and the metadata keys of its prediction (first available: effective 3-body value, else the input)
+RINV = 'DHIVJet12_rinv_proj'
+RINV_PREDICTION = ['rinvpred_3body', 'rinv_3body', 'rinvpred', 'rinv']
+# observables of the distribution grid, one row each
 SUBSTRUCTURE = ['Jet12_girth', 'Jet12_majoraxis', 'Jet12_minoraxis', 'Jet12_e2', 'Jet12_lundMult1']
 EVENT = ['MET', 'MT', 'Dijet_mass', 'Jet12_pt', 'DeltaPhi_MET_Jet12']
-ROW_TITLES = ['Jet substructure', 'Event level']
-RINV = 'DHIVJet12_rinv_proj'
-
-# dark jet chain: histogram prefix and label per level
+INVISIBLE = [RINV]
+ROW_TITLES = ['Jet substructure', 'Event level', 'Invisible fraction']
+# dark jet chain: histogram prefix and label per level, and the observables followed along it
 LEVELS = {'DP': 'DP', 'DH': 'DH', 'DHIV': 'DH stable', 'DHV': 'DH visible', '': 'Reco'}
 CHAIN_QTY = {'pt': f'jet ${PT}$', 'nconst': r'$n_\mathrm{const}$', 'girth': 'girth', 'lundMult1': f'Lund mult. (${KT}>1$ GeV)'}
-KTS = [1, 2, 5, 10]
+# distributions per jet collection
+COLLECTIONS = {'DP': 'Dark partons', 'DH': 'Dark hadrons', 'DHV': 'DH visible', '': 'Reco'}
+COLLECTION_QTY = ['nconst', 'girth', 'lundMult1']
+# means vs the varied parameter, and per-sample summary
+TRENDS = ['Jet12_lundMult1', 'Jet12_girth', 'MT', RINV]
+COUNTERS = ['n_pion', 'n_pion_stable', 'n_rho', 'n_rho_pipi', 'n_rho_3body', 'n_rho_SM']
+PLOTS = ['distributions', 'chain', 'collections', 'lund', 'trends']
 
-def par_label(key, value=None):
-    return f'${PAR[key]}$' if value is None else f'${PAR[key]}={value}$'
+# ---------------------------------------------------------------- parameters
 
-def regime_title(regime):
-    return f'{REGIMES[regime]} ({par_label("r", REF[regime])})'
+def parse_value(text):
+    try:
+        return float(text)
+    except ValueError:
+        return text
 
-SHIFT_COLUMNS = ['model', 'mpi_over_lambda', 'pvector', 'ref_model', 'ref_mpi_over_lambda', 'ref_pvector', 'variable', 'level', 'shift_percent', 'stat_error_percent']
+def same(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) <= 1e-3*max(1, abs(b))
+    return str(a) == str(b)
+
+def fmt(value):
+    return f'{value:g}' if isinstance(value, (int, float)) else str(value)
+
+def key_label(key):
+    return f'${SYMBOLS[key]}$' if key in SYMBOLS else key
+
+def label(key, value):
+    if value in VALUE_LABELS.get(key, {}):
+        return VALUE_LABELS[key][value]
+    return f'${SYMBOLS[key]}={fmt(value)}$' if key in SYMBOLS else f'{key}={fmt(value)}'
+
+def tag(key, value):
+    # file-name suffix for one parameter value
+    return f'_{key}{fmt(value)}'.replace('.', 'p')
 
 # ---------------------------------------------------------------- samples
 
-class Samples:
-    def __init__(self, base):
-        models = sorted(d for d in resolve_models(f'{base}/s-channel*') if os.path.exists(f'{d}/Hists.pkl'))
-        self.all = []
-        for d in accumulate_data([{'name': 'scan', 'models': models}])['scan']:
-            m = d['meta']
-            self.all.append({'r': round(m['mpi']/m['scale'], 2), 'pv': round(m['pvector'], 3), 'spec': m['spectrum'], 'hist': d['hist'], 'meta': m})
-        # the scan generated by run_scan.sh: all mpi/Lambda points at the reference probVector, plus the probVector points at the two reference mpi/Lambda
-        expected = [(spec, r, PV_REF) for spec in MODEL_LABEL for rs in RATIOS.values() for r in rs]
-        expected += [(spec, r, pv) for spec in MODEL_LABEL for r in REF.values() for pv in PV_SCAN]
-        found = {(s['spec'], s['r'], s['pv']) for s in self.all}
-        missing = [e for e in expected if e not in found]
-        if missing:
-            raise RuntimeError(f'{len(missing)} of {len(expected)} samples missing in {base}: ' +
-                               ', '.join(f'{MODEL_LABEL[m]} mpi/Lambda={r} pV={pv}' for m, r, pv in missing))
+def load(base):
+    models = sorted(d for d in resolve_models(f'{base}/*') if os.path.exists(f'{d}/Hists.pkl'))
+    samples = []
+    for d in accumulate_data([{'name': 'all', 'models': models}])['all']:
+        m = d['meta']
+        params = {k: v for k, v in m.items() if isinstance(v, (int, float, str))}
+        for k, f in DERIVED.items():
+            try:
+                params[k] = f(m)
+            except KeyError:
+                pass
+        samples.append({'params': params, 'hist': d['hist'], 'meta': m})
+    return samples
 
-    def get(self, spec, r, pv=PV_REF):
-        return next(s for s in self.all if s['spec'] == spec and s['r'] == r and s['pv'] == pv)
+def select(samples, fix):
+    # fix: key -> list of allowed values
+    return [s for s in samples if all(k in s['params'] and any(same(s['params'][k], v) for v in vs) for k, vs in fix.items())]
 
-    def select(self, spec, key, **fixed):
-        # all samples of one model with the given fixed r and/or pv, sorted by key
-        pts = [s for s in self.all if s['spec'] == spec and all(s[k] == v for k, v in fixed.items())]
-        return sorted(pts, key=lambda s: s[key])
+def values_of(samples, key):
+    values = []
+    for s in samples:
+        v = s['params'].get(key)
+        if v is not None and not any(same(v, x) for x in values):
+            values.append(v)
+    return sorted(values, key=lambda v: (isinstance(v, str), v))
 
-    def pvs(self, r):
-        return sorted({s['pv'] for s in self.all if s['spec'] == 'fcdc' and s['r'] == r})
+def find(samples, key, value):
+    matches = [s for s in samples if same(s['params'].get(key), value)]
+    if len(matches) > 1:
+        differ = sorted(k for k in matches[0]['params'] if len({fmt(s['params'].get(k)) for s in matches}) > 1)
+        raise RuntimeError(f'{len(matches)} samples with {key}={fmt(value)}; fix one of {differ} with --fix')
+    return matches[0] if matches else None
+
+def comparisons(samples, vary, ref, per):
+    # list of (per value or None, reference sample, [(varied value, sample), ...] including the reference)
+    out = []
+    for p in values_of(samples, per) if per else [None]:
+        sub = [s for s in samples if p is None or same(s['params'][per], p)]
+        points = [(v, find(sub, vary, v)) for v in values_of(sub, vary)]
+        ref_sample = find(sub, vary, ref)
+        if ref_sample is None:
+            print(f'no reference sample {vary}={fmt(ref)}' + (f' for {per}={fmt(p)}' if per else '') + ', skipped')
+            continue
+        out.append((p, ref_sample, points))
+    if not out:
+        raise RuntimeError('nothing to compare: check --vary, --ref, --fix and --per')
+    return out
 
 # ---------------------------------------------------------------- statistics
 
-def xvals(h):
-    # value per bin for means: counts filled into unit bins [n, n+1) (Lund multiplicity, hadron counts) are the integer n, not the bin center
-    e = h.axes[0].edges
-    if np.allclose(np.diff(e), 1) and np.allclose(e, np.round(e)):
-        return e[:-1]
-    return h.axes[0].centers
-
 def mean_err(h):
     # mean of a histogram and its standard error (the histograms store counts, so the event-level np.mean / scipy.stats.sem do not apply directly)
-    x, w = xvals(h), h.values()
+    x, w = h.axes[0].centers, h.values()
     m = np.average(x, weights=w)
     return m, np.sqrt(np.average((x - m)**2, weights=w)/w.sum())
 
@@ -97,11 +136,11 @@ def shift(s, ref, q):
     m, e = mean_err(s['hist'][q]); m0, e0 = mean_err(ref['hist'][q])
     return 100*(m/m0 - 1), 100*np.hypot(e/m0, m*e0/m0**2)
 
-def shift_row(s, ref, variable, level, sh):
-    return [MODEL_LABEL[s['spec']], s['r'], s['pv'], MODEL_LABEL[ref['spec']], ref['r'], ref['pv'], variable, level, round(float(sh[0]), 2), round(float(sh[1]), 2)]
-
 def rinv_mean(s):
     return s['meta'][RINV]['mean'], s['meta'][RINV]['stderr']
+
+def rinv_prediction(s):
+    return next((s['meta'][k] for k in RINV_PREDICTION if k in s['meta']), np.nan)
 
 def norm(h):
     v = h.values(); var = h.variances() if h.variances() is not None else v
@@ -123,7 +162,14 @@ def write_csv(outdir, name, columns, rows):
         w.writerow(columns)
         w.writerows(rows)
 
-# ---------------------------------------------------------------- figure helpers
+def styles(n):
+    # the repo style cycle, or a sequential colormap when there are more lines than styles
+    if n <= len(STYLES):
+        return STYLES[:n]
+    colors = mpl.colormaps['viridis'](np.linspace(0, 0.9, n))
+    return [{'color': c, 'marker': STYLES[k % len(STYLES)]['marker'], 'linestyle': '-'} for k, c in enumerate(colors)]
+
+# ---------------------------------------------------------------- distributions
 
 def xrange(hs, lo=0.002, hi=0.997):
     e = hs[0].axes[0].edges
@@ -132,12 +178,12 @@ def xrange(hs, lo=0.002, hi=0.997):
     return e[i0], e[i1]
 
 def overlay(fig, spec_ax, entries, ref, q, ylabel=True):
-    # entries: list of (label, hist, style index, is_ref); unit-normalized, log y, plus ratio to the reference
+    # entries: list of (label, hist, style, is_ref); unit-normalized, log y, plus ratio to the reference
     gs = spec_ax.subgridspec(2, 1, height_ratios=[2.6, 1], hspace=0.07)
     ax = fig.add_subplot(gs[0]); rax = fig.add_subplot(gs[1], sharex=ax)
     href = entries[ref][1]; pr, er = norm(href); e = href.axes[0].edges
-    for lab, h, k, isref in entries:
-        st = STYLES[k]; col = st['color']
+    for lab, h, st, isref in entries:
+        col = st['color']
         hep.histplot(h, density=True, ax=ax, label=lab, flow='none', yerr=False, color=col, linestyle=st['linestyle'], linewidth=2)
         p, err = norm(h)
         with np.errstate(divide='ignore', invalid='ignore'):
@@ -160,14 +206,14 @@ def overlay(fig, spec_ax, entries, ref, q, ylabel=True):
     plt.setp(ax.get_xticklabels(), visible=False)
     return ax
 
-def grid_figure(rows, entries_fn, ref, outdir, name, row_titles, w=22, h=10.2):
-    # rows: list of observable lists; entries_fn(q, row index) -> overlay entries
+def grid_figure(rows, entries, ref, outdir, name, row_titles, w=22, h=10.2):
+    # rows: list of observable lists; entries: (label, sample, style, is_ref)
     fig = plt.figure(figsize=(w, h))
     gs = fig.add_gridspec(len(rows), max(len(r) for r in rows), wspace=0.32, hspace=0.42)
     first = None
     for i, qs in enumerate(rows):
         for j, q in enumerate(qs):
-            ax = overlay(fig, gs[i, j], entries_fn(q, i), ref, q, ylabel=(j == 0))
+            ax = overlay(fig, gs[i, j], [(lab, s['hist'][q], st, isref) for lab, s, st, isref in entries], ref, q, ylabel=(j == 0))
             if j == 0:
                 ax.set_title(row_titles[i], loc='left', fontsize=18, fontweight='bold', pad=10)
             first = first or ax
@@ -176,28 +222,60 @@ def grid_figure(rows, entries_fn, ref, outdir, name, row_titles, w=22, h=10.2):
     fig.legend(hs, ls, loc='lower center', bbox_to_anchor=(0.5, fig.subplotpars.top + 0.55/h), ncol=len(hs), framealpha=0.5, handlelength=2.6)
     save(fig, outdir, name, dpi=100)
 
-def scan_entries(S, spec, values, ref, key):
-    # overlay entries for a Lambda (key 'r') or probVector (key 'pv') scan; the other parameter is fixed via ref = (r, pv)
-    def fn(q, i):
-        out = []
-        for k, v in enumerate(values):
-            s = S.get(spec, v, ref[1]) if key == 'r' else S.get(spec, ref[0], v)
-            lab = par_label(key, v) + (' (ref)' if v == ref[key == 'pv'] else '')
-            out.append((lab, s['hist'][q], k, v == ref[key == 'pv']))
-        return out
-    return fn
+def overlay_entries(vary, ref, points):
+    sts = styles(len(points))
+    return [(label(vary, v) + (' (ref)' if same(v, ref) else ''), s, st, same(v, ref)) for (v, s), st in zip(points, sts)]
 
-def chain_figure(entries, outdir, name, ylabel, legend_title=None):
-    # mean shift along the dark jet chain; entries: (label, sample, reference sample, style); returns the shifts as table rows
+def plot_distributions(comps, args):
+    for p, _, points in comps:
+        suffix, title = (tag(args.per, p), f', {label(args.per, p)}') if args.per else ('', '')
+        entries = overlay_entries(args.vary, args.ref, points)
+        ref = next(i for i, e in enumerate(entries) if e[3])
+        grid_figure([SUBSTRUCTURE, EVENT, INVISIBLE], entries, ref, args.outdir, f'distributions{suffix}', [t + title for t in ROW_TITLES], h=15.3)
+
+def plot_collections(comps, args):
+    rows = [[f'{pre}Jet12_{q}' for q in COLLECTION_QTY] for pre in COLLECTIONS]
+    for p, _, points in comps:
+        suffix, title = (tag(args.per, p), f', {label(args.per, p)}') if args.per else ('', '')
+        entries = overlay_entries(args.vary, args.ref, points)
+        ref = next(i for i, e in enumerate(entries) if e[3])
+        grid_figure(rows, entries, ref, args.outdir, f'collections{suffix}', [t + title for t in COLLECTIONS.values()], w=15, h=19)
+
+# ---------------------------------------------------------------- mean shifts vs the reference
+
+def shift_entries(comps, args):
+    # one entry per non-reference sample: (label, sample, reference sample, per value, varied value, style)
+    raw = [(p, v, s, ref) for p, ref, points in comps for v, s in points if not same(v, args.ref)]
+    single = len({fmt(v) for _, v, _, _ in raw}) == 1
+    out = []
+    for (p, v, s, ref), st in zip(raw, styles(len(raw))):
+        if args.per:
+            lab = fmt(p) if single else f'{label(args.per, p)}, {label(args.vary, v)}'
+        else:
+            lab = label(args.vary, v)
+        out.append((lab, s, ref, p, v, st))
+    # with one varied value per comparison, the legend lists the per values and the axis names the comparison
+    ylabel = f'{label(args.vary, raw[0][1])} vs {label(args.vary, args.ref)} [%]' if single else 'mean shift vs ref. [%]'
+    legend_title = key_label(args.per) if args.per and single else None
+    return out, ylabel, legend_title
+
+def shift_columns(args):
+    return ([args.per] if args.per else []) + [args.vary, f'ref_{args.vary}', 'variable', 'level', 'shift_percent', 'stat_error_percent']
+
+def shift_row(args, p, v, variable, level, sh):
+    return ([fmt(p)] if args.per else []) + [fmt(v), fmt(args.ref), variable, level, round(float(sh[0]), 2), round(float(sh[1]), 2)]
+
+def plot_chain(comps, args):
+    entries, ylabel, legend_title = shift_entries(comps, args)
     fig, axes = plt.subplots(1, len(CHAIN_QTY), figsize=(17, 4.6))
     x = np.arange(len(LEVELS))
     rows = []
-    for lab, s, ref, st in entries:
+    for lab, s, ref, p, v, st in entries:
         for ax, q in zip(axes, CHAIN_QTY):
             sh = [shift(s, ref, f'{pre}Jet12_{q}') for pre in LEVELS]
             ax.errorbar(x, [a for a, _ in sh], yerr=[b for _, b in sh], color=st['color'], marker=st['marker'], linestyle=st['linestyle'],
                         fillstyle='none', ms=8, capsize=3, linewidth=2, label=lab)
-            rows += [shift_row(s, ref, f'Jet12_{q}', level, v) for level, v in zip(LEVELS.values(), sh)]
+            rows += [shift_row(args, p, v, f'Jet12_{q}', level, val) for level, val in zip(LEVELS.values(), sh)]
     for ax, qlab in zip(axes, CHAIN_QTY.values()):
         ax.axhline(0, color=MUTED, linewidth=1)
         ax.set_title(qlab, fontsize=20)
@@ -207,240 +285,112 @@ def chain_figure(entries, outdir, name, ylabel, legend_title=None):
     hs, ls = axes[0].get_legend_handles_labels()
     fig.tight_layout(w_pad=1.2, rect=(0, 0, 1, 0.86))
     fig.legend(hs, ls, loc='upper center', bbox_to_anchor=(0.5, 1.0), ncol=len(hs), framealpha=0.5, fontsize=16, title=legend_title)
-    save(fig, outdir, name)
-    return rows
+    save(fig, args.outdir, 'chain')
+    write_csv(args.outdir, 'chain_shifts', shift_columns(args), rows)
 
-def style(k):
-    return STYLES[k % len(STYLES)]
-
-# ---------------------------------------------------------------- Lambda scan
-
-def lambda_scan(S, outdir):
+def plot_lund(comps, args):
+    # shift of the mean primary Lund multiplicity vs the kT threshold, for dark partons and reco jets
+    entries, ylabel, legend_title = shift_entries(comps, args)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6), sharex=True)
     rows = []
-    for regime, ratios in RATIOS.items():
-        r = REF[regime]
-        # reco-level distributions
-        grid_figure([SUBSTRUCTURE, EVENT], scan_entries(S, 'fcdc', ratios, (r, PV_REF), 'r'), ratios.index(r), outdir, f'distributions_{regime}', ROW_TITLES)
-        # along the dark jet chain
-        others = [x for x in ratios if x != r]
-        rows += chain_figure([(par_label('r', x), S.get('fcdc', x), S.get('fcdc', r), style(k)) for k, x in enumerate(others)],
-                             outdir, f'chain_{regime}', 'mean shift vs ref. [%]')
-    write_csv(outdir, 'chain_shifts', SHIFT_COLUMNS, rows)
-
-    # means vs mpi/Lambda across both regimes, complete and simplified
-    fig, axes = plt.subplots(1, 4, figsize=(22, 5.4))
-    for ax, q in zip(axes, ['Jet12_lundMult1', 'Jet12_girth', 'MT', RINV]):
-        for k, (spec, lab) in enumerate(MODEL_LEGEND.items()):
-            st = STYLES[k]
-            pts = S.select(spec, 'r', pv=PV_REF)
-            ms = [rinv_mean(s) if q == RINV else mean_err(s['hist'][q]) for s in pts]
-            ax.plot([s['r'] for s in pts], [m for m, _ in ms], label=lab, fillstyle='none', ms=8, **st)
-            ax.errorbar([s['r'] for s in pts], [m for m, _ in ms], yerr=[e for _, e in ms], fmt='none', ecolor=st['color'], capsize=3)
-        ax.axvline(THRESHOLD, color=MUTED, linestyle='--', linewidth=1.5, label='2-body | 3-body threshold')
-        ax.set_xlabel(par_label('r'))
-        ax.set_ylabel('mean ' + (CHAIN_QTY['lundMult1'] if q == 'Jet12_lundMult1' else (S.all[0]['hist'][q].axes[0].label or q)))
-    hs, ls = axes[0].get_legend_handles_labels()
-    fig.tight_layout(w_pad=2.5)
-    fig.legend(hs, ls, loc='lower center', bbox_to_anchor=(0.5, 0.98), ncol=3, framealpha=0.5)
-    save(fig, outdir, 'means_vs_mpi_over_lambda', dpi=100)
-
-    # per-jet rinv vs mpi/Lambda, generated vs prediction (0.5 in 2-body, effective-rinv formula in 3-body)
-    fig, ax = plt.subplots(figsize=(10, 7))
-    k = 0
-    for reg, below in [(REGIMES['2body'], True), (REGIMES['3body'], False)]:
-        for spec, lab, pk in [('fcdc', 'FCDC', 'rinvpred_3body'), ('fcdcSimp', 'simplified', 'rinv_3body')]:
-            st = STYLES[k]; k += 1
-            pts = [s for s in S.select(spec, 'r', pv=PV_REF) if (s['r'] < THRESHOLD) == below]
-            xs = [s['r'] for s in pts]
-            ax.errorbar(xs, [rinv_mean(s)[0] for s in pts], yerr=[rinv_mean(s)[1] for s in pts],
-                        fmt=st['marker'], fillstyle='none', ms=9, color=st['color'], capsize=3, linestyle='none', label=f'{lab}, {reg}: generated')
-            ax.plot(xs, [s['meta'].get(pk, 0.5) for s in pts], linestyle=st['linestyle'], color=st['color'], linewidth=1.5, label=f'{lab}, {reg}: prediction')
-    ax.axvline(THRESHOLD, color=MUTED, linestyle='--', linewidth=1.5)
-    ax.set_xlabel(f'{par_label("r")}  ({par_label("pv", PV_REF)})'); ax.set_ylabel('mean ' + S.all[0]['hist'][RINV].axes[0].label)
-    ax.legend(framealpha=0.5, fontsize=12, loc='lower left', ncol=2)
-    ax.set_ylim(0.3, 0.52)
-    save(fig, outdir, 'rinv_vs_mpi_over_lambda')
-
-# ---------------------------------------------------------------- probVector scan
-
-def probvector_scan(S, outdir):
-    rows = []
-    for regime in RATIOS:
-        r = REF[regime]; pvs = S.pvs(r)
-        # reco-level distributions
-        grid_figure([SUBSTRUCTURE, EVENT], scan_entries(S, 'fcdc', pvs, (r, PV_REF), 'pv'), pvs.index(PV_REF), outdir, f'distributions_{regime}', ROW_TITLES)
-        # along the dark jet chain: mean shifts, and the distributions per collection
-        rows += chain_figure([(par_label('pv', pv), S.get('fcdc', r, pv), S.get('fcdc', r), style(k)) for k, pv in enumerate(x for x in pvs if x != PV_REF)],
-                             outdir, f'chain_{regime}', 'mean shift vs ref. [%]')
-        collections = [[f'{pre}Jet12_{v}' for v in ['nconst', 'girth', 'lundMult1']] for pre in ['DP', 'DH', 'DHV', '']]
-        grid_figure(collections, scan_entries(S, 'fcdc', pvs, (r, PV_REF), 'pv'), pvs.index(PV_REF), outdir, f'collections_{regime}',
-                    ['Dark partons', 'Dark hadrons', 'DH visible', 'Reco'], w=15, h=19)
-    write_csv(outdir, 'chain_shifts', SHIFT_COLUMNS, rows)
-
-    # per-jet rinv vs probVector in both regimes, generated vs prediction (0.5 in 2-body, effective-rinv formula in 3-body)
-    fig, ax = plt.subplots(figsize=(10, 7))
-    k = 0
-    for regime, reg in REGIMES.items():
-        for spec, lab, pk in [('fcdc', 'FCDC', 'rinvpred_3body'), ('fcdcSimp', 'simplified', 'rinv_3body')]:
-            st = STYLES[k]; k += 1
-            pts = S.select(spec, 'pv', r=REF[regime])
-            xs = [s['pv'] for s in pts]
-            ax.errorbar(xs, [rinv_mean(s)[0] for s in pts], yerr=[rinv_mean(s)[1] for s in pts],
-                        fmt=st['marker'], fillstyle='none', ms=9, color=st['color'], capsize=3, linestyle='none', label=f'{lab}, {reg}: generated')
-            ax.plot(xs, [s['meta'].get(pk, 0.5) for s in pts], linestyle=st['linestyle'], color=st['color'], linewidth=1.5, label=f'{lab}, {reg}: prediction')
-    ax.set_xlabel(f'probVector {par_label("pv")}'); ax.set_ylabel('mean ' + S.all[0]['hist'][RINV].axes[0].label)
-    ax.legend(framealpha=0.5, fontsize=12, loc='lower left', ncol=2)
-    save(fig, outdir, 'rinv_vs_pvector')
-
-# ---------------------------------------------------------------- complete vs simplified
-
-def complete_vs_simplified(S, outdir):
-    # reco-level distributions at the two reference points
-    qs = ['Jet12_girth', 'Jet12_lundMult1', 'MET', 'MT', RINV]
-    def entries(q, i):
-        r = REF[list(REGIMES)[i]]
-        return [(MODEL_LEGEND['fcdc'], S.get('fcdc', r)['hist'][q], 0, True), (MODEL_LEGEND['fcdcSimp'], S.get('fcdcSimp', r)['hist'][q], 1, False)]
-    grid_figure([qs]*len(REGIMES), entries, 0, outdir, 'distributions', [regime_title(regime) for regime in REGIMES])
-
-    # along the dark jet chain at every mpi/Lambda: 2-body points in blues, 3-body points in oranges
-    blues = mpl.colormaps['Blues'](np.linspace(0.45, 0.95, len(RATIOS['2body']))); oranges = mpl.colormaps['Oranges'](np.linspace(0.45, 0.95, len(RATIOS['3body'])))
-    ents = [(f'{r}', S.get('fcdcSimp', r), S.get('fcdc', r), dict(color=blues[k], marker='o', linestyle='-')) for k, r in enumerate(RATIOS['2body'])]
-    ents += [(f'{r}', S.get('fcdcSimp', r), S.get('fcdc', r), dict(color=oranges[k], marker='s', linestyle='--')) for k, r in enumerate(RATIOS['3body'])]
-    rows = chain_figure(ents, outdir, 'chain', 'simplified vs FCDC [%]', legend_title=par_label('r'))
-    write_csv(outdir, 'chain_shifts', SHIFT_COLUMNS, rows)
-
-    # per-jet rinv distribution, linear y with stat bands
-    fig = plt.figure(figsize=(16, 7))
-    gs = fig.add_gridspec(1, 2, wspace=0.22)
-    for i, regime in enumerate(REGIMES):
-        ttl = regime_title(regime)
-        sub = gs[i].subgridspec(2, 1, height_ratios=[2.6, 1], hspace=0.07)
-        ax = fig.add_subplot(sub[0]); rax = fig.add_subplot(sub[1], sharex=ax)
-        hf, hs = S.get('fcdc', REF[regime])['hist'][RINV], S.get('fcdcSimp', REF[regime])['hist'][RINV]
-        e = hf.axes[0].edges
-        pf, ef = norm(hf); ps, es = norm(hs)
-        for p, err, k, lab in [(pf, ef, 0, MODEL_LEGEND['fcdc']), (ps, es, 1, MODEL_LEGEND['fcdcSimp'])]:
-            st = STYLES[k]
-            hep.histplot(p, e, ax=ax, label=lab, color=st['color'], linestyle=st['linestyle'], linewidth=2)
-            ax.fill_between(e[:-1], p-err, p+err, step='post', color=st['color'], alpha=0.25, linewidth=0)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            ratio = ps/pf; rerr = np.sqrt((es/pf)**2 + (ps*ef/pf**2)**2)
-        rax.fill_between(e[:-1], 1-ef/pf, 1+ef/pf, step='post', color=STYLES[0]['color'], alpha=0.25, linewidth=0)
-        rax.axhline(1, color=STYLES[0]['color'], linewidth=1.5)
-        rax.errorbar(0.5*(e[1:]+e[:-1]), ratio, yerr=rerr, fmt=STYLES[1]['marker'], fillstyle='none', color=STYLES[1]['color'], capsize=2, linestyle='none')
-        rax.set_ylim(0.4, 1.6)
-        ax.set_xlim(0, 1); ax.set_ylabel('Fraction of jets' if i == 0 else '')
-        rax.set_ylabel('simp. / FCDC' if i == 0 else '', fontsize=14); rax.set_xlabel(hf.axes[0].label)
-        plt.setp(ax.get_xticklabels(), visible=False)
-        ax.set_title(f'{ttl}\njets with no invisible energy: {pf[0]*100:.1f} vs {ps[0]*100:.1f} percent', loc='left', fontsize=15)
-        ax.legend(framealpha=0.5, fontsize=14, loc='upper right')
-    save(fig, outdir, 'rinv_per_jet')
-
-    # origin of the 3-body jet pT offset. Left: fraction of rho decays that give an invisible pion (rho -> pi q qbar),
-    # complete model: stable-flavour rho states / all Nf^2 rho states; simplified model: input rinv.
-    # Right: simplified vs complete visible jet pT, measured vs (1 - rinv_eff,simp) / (1 - rinv_eff,complete) - 1.
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(17, 6.2))
-    for k, (spec, lab) in enumerate(MODEL_LEGEND.items()):
-        st = STYLES[k]
-        pts = [s for s in S.select(spec, 'r', pv=PV_REF) if s['r'] > THRESHOLD]
-        frac, err = [], []
-        for s in pts:
-            n3, nsm = mean_err(s['hist']['n_rho_3body'])[0], mean_err(s['hist']['n_rho_SM'])[0]
-            f = n3/(n3 + nsm); ndecays = (n3 + nsm)*s['hist']['n_rho_3body'].values().sum()
-            frac.append(f); err.append(np.sqrt(f*(1 - f)/ndecays))
-        a1.errorbar([s['r'] for s in pts], frac, yerr=err, color=st['color'], marker=st['marker'], linestyle='none', fillstyle='none', ms=9, capsize=3, label=f'{lab}: generated')
-        m = pts[0]['meta']
-        if spec == 'fcdc':
-            nu = m['Nf'] - m['Ns']
-            expected, elab = (m['Nf']*(m['Nf'] - 1) - nu*(nu - 1))/m['Nf']**2, 'stable-flavour states / $N_f^2$'
-        else:
-            expected, elab = m['rinv'], r'input $r_{inv}$'
-        a1.axhline(expected, color=st['color'], linestyle=st['linestyle'], linewidth=1.5, label=f'{lab}: {elab} = {expected:.3f}')
-    a1.set_xlabel(f'{par_label("r")}  ({REGIMES["3body"]}, {par_label("pv", PV_REF)})'); a1.set_ylabel(r'fraction of $\rho$ decays to $\pi + q\bar{q}$')
-    a1.legend(framealpha=0.5, fontsize=12, loc='center right')
-    rs = [s['r'] for s in S.select('fcdc', 'r', pv=PV_REF)]
-    for k, pre in enumerate(['DHV', '']):
-        lab = LEVELS[pre]
-        st = STYLES[k]
-        sh = [shift(S.get('fcdcSimp', r), S.get('fcdc', r), f'{pre}Jet12_pt') for r in rs]
-        a2.errorbar(rs, [a for a, _ in sh], yerr=[b for _, b in sh], color=st['color'], marker=st['marker'], linestyle='none', fillstyle='none', ms=9, capsize=3, label=f'{lab} jet ${PT}$')
-    pred = [100*((1 - S.get('fcdcSimp', r)['meta'].get('rinv_3body', 0.5))/(1 - S.get('fcdc', r)['meta'].get('rinvpred_3body', 0.5)) - 1) for r in rs]
-    a2.plot(rs, pred, color=MUTED, linestyle='--', linewidth=2, label='effective-$r_{inv}$ prediction')
-    a2.axvline(THRESHOLD, color=MUTED, linestyle=':', linewidth=1.5); a2.axhline(0, color=MUTED, linewidth=1)
-    a2.set_xlabel(f'{par_label("r")}  ({par_label("pv", PV_REF)})'); a2.set_ylabel('simplified vs FCDC [%]')
-    a2.legend(framealpha=0.5, fontsize=12, loc='lower left')
-    fig.tight_layout(w_pad=3)
-    save(fig, outdir, 'pt_offset_3body')
-
-# ---------------------------------------------------------------- Lund multiplicity vs kT threshold
-
-def lund_kt(S, outdir):
-    # shift of the mean primary Lund multiplicity vs kT threshold (rows: DP, reco; columns: Lambda and probVector scans per regime)
-    scans = []
-    for regime, r in REF.items():
-        scans.append((f'$\\Lambda$, {REGIMES[regime]} (ref. {r})', [(par_label('r', x), S.get('fcdc', x), S.get('fcdc', r)) for x in RATIOS[regime] if x != r]))
-    for regime, r in REF.items():
-        scans.append((f'{par_label("pv")}, {REGIMES[regime]} (ref. {PV_REF})', [(par_label('pv', pv), S.get('fcdc', r, pv), S.get('fcdc', r)) for pv in [min(PV_SCAN), max(PV_SCAN)]]))
-    fig, axes = plt.subplots(2, len(scans), figsize=(17, 8.5), sharex=True)
-    rows = []
-    for row, pre in enumerate(['DP', '']):
-        rlab = LEVELS[pre]
-        for col, (title, ents) in enumerate(scans):
-            ax = axes[row, col]
-            for k, (lab, s, ref) in enumerate(ents):
-                sh = [shift(s, ref, f'{pre}Jet12_lundMult{kt}') for kt in KTS]
-                ax.errorbar(KTS, [a for a, _ in sh], yerr=[b for _, b in sh], color=style(k)['color'], marker=style(k)['marker'], linestyle=style(k)['linestyle'],
-                            fillstyle='none', ms=8, capsize=3, linewidth=2, label=lab)
-                rows += [shift_row(s, ref, f'Jet12_lundMult{kt}', rlab, v) for kt, v in zip(KTS, sh)]
-            ax.axhline(0, color=MUTED, linewidth=1)
-            ax.set_xscale('log'); ax.set_xticks(KTS, [str(kt) for kt in KTS])
-            ax.tick_params(labelsize=15)
-            if row == 0:
-                ax.set_title(title, fontsize=18)
-                ax.legend(fontsize=13, framealpha=0.5)
-            else:
-                ax.set_xlabel(f'Lund ${KT}$ threshold [GeV]', fontsize=16)
-        axes[row, 0].set_ylabel(f'{rlab}: Lund mult. shift [%]', fontsize=16)
+    for ax, pre in zip(axes, ['DP', '']):
+        for lab, s, ref, p, v, st in entries:
+            sh = [shift(s, ref, f'{pre}Jet12_lundMult{kt}') for kt in KT_CUTS]
+            ax.errorbar(KT_CUTS, [a for a, _ in sh], yerr=[b for _, b in sh], color=st['color'], marker=st['marker'], linestyle=st['linestyle'],
+                        fillstyle='none', ms=8, capsize=3, linewidth=2, label=lab)
+            rows += [shift_row(args, p, v, f'Jet12_lundMult{kt}', LEVELS[pre], val) for kt, val in zip(KT_CUTS, sh)]
+        ax.axhline(0, color=MUTED, linewidth=1)
+        ax.set_xscale('log'); ax.set_xticks(KT_CUTS, [str(kt) for kt in KT_CUTS])
+        ax.set_title(LEVELS[pre], fontsize=18)
+        ax.set_xlabel(f'Lund ${KT}$ threshold [GeV]')
+    axes[0].set_ylabel(f'Lund multiplicity: {ylabel}')
+    axes[0].legend(fontsize=13, framealpha=0.5, title=legend_title)
     fig.tight_layout()
-    save(fig, outdir, 'shift_vs_kt_threshold')
-    write_csv(outdir, 'shifts', SHIFT_COLUMNS, rows)
+    save(fig, args.outdir, 'lund_kt_threshold')
+    write_csv(args.outdir, 'lund_shifts', shift_columns(args), rows)
 
-# ---------------------------------------------------------------- per-sample summary table
+# ---------------------------------------------------------------- means vs the varied parameter
 
-def sample_summary(S, outdir):
-    mean = lambda s, q: round(float(mean_err(s['hist'][q])[0]), 4)
-    lund = [q for q in (f'{pre}Jet12_lundMult{kt}' for pre in ['DP', ''] for kt in KTS) if q not in SUBSTRUCTURE]
-    columns = (['model', 'mpi_over_lambda', 'pvector', 'Lambda', 'mrho'] + SUBSTRUCTURE + EVENT + lund +
-               ['rinv_per_jet', 'rinv_per_jet_stat_error', 'rinv_prediction', 'n_rho_3body', 'n_rho_SM', 'vector_fraction', 'jet_pt_reco_over_DH_visible'])
+def plot_trends(samples, args):
+    # one line per combination of the --group values; the per-jet rinv panel also shows its prediction
+    combos = list(itertools.product(*[values_of(samples, g) for g in args.group]))
+    lines = []
+    for combo in combos:
+        sub = [s for s in samples if all(same(s['params'][g], c) for g, c in zip(args.group, combo))]
+        if sub:
+            lines.append((', '.join(label(g, c) for g, c in zip(args.group, combo)) or None, combo, sorted(sub, key=lambda s: s['params'][args.vary])))
+    fig, axes = plt.subplots(1, len(TRENDS), figsize=(22, 5.4))
     rows = []
-    for s in sorted(S.all, key=lambda s: (s['spec'], s['r'], s['pv'])):
-        m = s['meta']
-        rows.append([MODEL_LABEL[s['spec']], s['r'], s['pv'], round(m['scale'], 4), round(m['mrho'], 4)] +
-                    [mean(s, q) for q in SUBSTRUCTURE + EVENT + lund] +
-                    [round(float(rinv_mean(s)[0]), 4), round(float(rinv_mean(s)[1]), 4), round(float(m.get('rinvpred_3body', m.get('rinv_3body', 0.5))), 4),
-                     mean(s, 'n_rho_3body'), mean(s, 'n_rho_SM'),
-                     round(mean(s, 'n_rho')/(mean(s, 'n_rho') + mean(s, 'n_pion')), 3),
-                     round(mean(s, 'Jet12_pt')/mean(s, 'DHVJet12_pt'), 3)])
-    write_csv(outdir, 'sample_summary', columns, rows)
+    for ax, q in zip(axes, TRENDS):
+        for (lab, combo, pts), st in zip(lines, styles(len(lines))):
+            xs = [s['params'][args.vary] for s in pts]
+            ms = [rinv_mean(s) if q == RINV else mean_err(s['hist'][q]) for s in pts]
+            ax.plot(xs, [m for m, _ in ms], label=lab, fillstyle='none', ms=8, color=st['color'], marker=st['marker'], linestyle=st['linestyle'])
+            ax.errorbar(xs, [m for m, _ in ms], yerr=[e for _, e in ms], fmt='none', ecolor=st['color'], capsize=3)
+            pred = [rinv_prediction(s) if q == RINV else np.nan for s in pts]
+            if q == RINV:
+                ax.plot(xs, pred, color=st['color'], linestyle=':', linewidth=1.5)
+            rows += [[fmt(c) for c in combo] + [fmt(x), q, round(float(m), 5), round(float(e), 5), '' if np.isnan(pr) else round(float(pr), 5)]
+                     for x, (m, e), pr in zip(xs, ms, pred)]
+        for x in args.vline:
+            ax.axvline(x, color=MUTED, linestyle='--', linewidth=1.5)
+        ax.set_xlabel(key_label(args.vary))
+        ax.set_ylabel('mean ' + (CHAIN_QTY['lundMult1'] if q == 'Jet12_lundMult1' else (samples[0]['hist'][q].axes[0].label or q)))
+    axes[-1].plot([], [], color=MUTED, linestyle=':', linewidth=1.5, label='prediction')
+    hs, ls = [], []
+    for ax in [axes[0], axes[-1]]:
+        for h, l in zip(*ax.get_legend_handles_labels()):
+            if l not in ls and not l.startswith('_'):
+                hs.append(h); ls.append(l)
+    fig.tight_layout(w_pad=2.5)
+    fig.legend(hs, ls, loc='lower center', bbox_to_anchor=(0.5, 0.98), ncol=min(len(hs), 5), framealpha=0.5)
+    save(fig, args.outdir, 'trends', dpi=100)
+    write_csv(args.outdir, 'trends', list(args.group) + [args.vary, 'variable', 'mean', 'stat_error', 'prediction'], rows)
 
-PARTS = {
-    'lambda_scan': lambda_scan,
-    'probvector_scan': probvector_scan,
-    'complete_vs_simplified': complete_vs_simplified,
-    'lund_kt_threshold': lund_kt,
-}
+# ---------------------------------------------------------------- per-sample summary
+
+def write_summary(samples, args):
+    keys = list(dict.fromkeys([args.vary] + ([args.per] if args.per else []) + list(args.group) + list(args.fix)))
+    lund = [f'{pre}Jet12_lundMult{kt}' for pre in ['DP', ''] for kt in KT_CUTS if f'{pre}Jet12_lundMult{kt}' not in SUBSTRUCTURE]
+    pts = [f'{pre}Jet12_pt' for pre in LEVELS if f'{pre}Jet12_pt' not in EVENT]
+    qs = SUBSTRUCTURE + EVENT + pts + lund + COUNTERS
+    rows = []
+    for s in sorted(samples, key=lambda s: [str(s['params'].get(k)) for k in keys]):
+        h = s['hist'][RINV]
+        first_bin = h.values()[0]/h.values().sum()
+        rows.append([fmt(s['params'].get(k, '')) for k in keys] + [round(float(mean_err(s['hist'][q])[0]), 4) for q in qs] +
+                    [round(float(rinv_mean(s)[0]), 4), round(float(rinv_mean(s)[1]), 4), round(float(rinv_prediction(s)), 4), round(float(first_bin), 4)])
+    # rinv_first_bin: fraction of jets in the first bin of the per-jet rinv histogram (jets without invisible energy)
+    write_csv(args.outdir, 'summary', keys + qs + ['rinv_per_jet', 'rinv_per_jet_stat_error', 'rinv_prediction', 'rinv_first_bin'], rows)
 
 if __name__ == '__main__':
     parser = ArgumentParser(formatter_class=ArgumentDefaultsRawHelpFormatter)
-    parser.add_argument('--samples', type=str, default=os.environ.get('FCDC_SAMPLES', 'models/fcdc'), help='directory with the s-channel_* sample folders (env FCDC_SAMPLES)')
-    parser.add_argument('--outdir', type=str, default='plots/fcdc_scan', help='output directory, one subdirectory per part of the study')
-    parser.add_argument('--only', type=str, nargs='*', default=list(PARTS), choices=list(PARTS), help='make only these parts of the study')
+    parser.add_argument('--samples', type=str, default=os.environ.get('FCDC_SAMPLES', 'models'), help='directory with the sample folders (env FCDC_SAMPLES)')
+    parser.add_argument('--outdir', type=str, required=True, help='output directory')
+    parser.add_argument('--vary', type=str, required=True, help=f'varied parameter: any metadata key, or one of {list(DERIVED)}')
+    parser.add_argument('--ref', type=parse_value, default=None, help='reference value of the varied parameter (needed for all plots except trends)')
+    parser.add_argument('--fix', type=str, nargs='*', default=[], help='select samples: key=value or key=value1,value2,...')
+    parser.add_argument('--per', type=str, default=None, help='repeat the comparison for each value of this parameter')
+    parser.add_argument('--group', type=str, nargs='*', default=[], help='trends: one line per combination of these parameters')
+    parser.add_argument('--plots', type=str, nargs='*', default=None, choices=PLOTS, help='plots to make (default: all comparison plots with --ref, trends without)')
+    parser.add_argument('--vline', type=float, nargs='*', default=[], help='trends: vertical lines at these values of the varied parameter')
     args = parser.parse_args()
+    args.fix = {k: [parse_value(v) for v in vs.split(',')] for k, vs in (f.split('=', 1) for f in args.fix)}
+    if args.plots is None:
+        args.plots = [p for p in PLOTS if p != 'trends'] if args.ref is not None else ['trends']
 
-    S = Samples(args.samples)
-    print(f'{len(S.all)} samples from {args.samples}')
-    for part in args.only:
-        PARTS[part](S, f'{args.outdir}/{part}')
-        print(f'{part} done')
-    sample_summary(S, args.outdir)
+    samples = select(load(args.samples), args.fix)
+    print(f'{len(samples)} samples selected from {args.samples}')
+    if not samples:
+        raise RuntimeError('no samples selected: check --samples and --fix')
+    write_summary(samples, args)
+    if 'trends' in args.plots:
+        plot_trends(samples, args)
+    others = [p for p in args.plots if p != 'trends']
+    if others:
+        if args.ref is None:
+            raise RuntimeError(f'--ref is needed for {others}')
+        comps = comparisons(samples, args.vary, args.ref, args.per)
+        for p in others:
+            globals()[f'plot_{p}'](comps, args)
     print(f'output in {args.outdir}')
